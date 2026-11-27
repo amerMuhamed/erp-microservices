@@ -42,15 +42,15 @@ No synchronous call exists between product-service and inventory-service. There 
 
 ## RabbitMQ topology
 
-| Entity | Name | Notes |
-|---|---|---|
-| Exchange | `erp.events` | topic, durable |
-| Routing key | `product.created` | |
-| Queue | `inventory.product-created` | durable, dead-letter enabled |
-| Dead-letter exchange | `erp.events.dlx` | topic, durable |
-| Dead-letter queue | `inventory.product-created.dlq` | durable |
+| Entity | Name | Declared by | Notes |
+|---|---|---|---|
+| Exchange | `erp.events` | product-service and inventory-service | topic, durable |
+| Routing key | `product.created` | inventory-service binding | |
+| Queue | `inventory.product-created` | inventory-service | durable, dead-letter enabled |
+| Dead-letter exchange | `erp.events.dlx` | inventory-service | topic, durable |
+| Dead-letter queue | `inventory.product-created.dlq` | inventory-service | durable |
 
-Both services declare the same topology idempotently. This keeps the queue available even when inventory-service starts after product-service, so messages are not lost during startup order changes.
+Each service declares only what it needs. Both declare the shared `erp.events` exchange with identical properties (`durable=true`, `autoDelete=false`), while inventory-service owns the consumer queue, its binding, and the dead-letter infrastructure.
 
 ## Prerequisites
 
@@ -115,7 +115,7 @@ cd product-service
 .\mvnw.cmd spring-boot:run
 ```
 
-Start inventory-service before or after product-service; the durable queue preserves messages while the consumer is down.
+Start inventory-service at least once before creating products so it declares the durable queue and binding. After that, the queue preserves messages while the consumer is down and startup order no longer matters.
 
 Existing services keep their current configuration:
 
@@ -175,7 +175,7 @@ A product has at most one inventory record, enforced by a unique constraint on `
 - The consumer uses automatic acknowledgement, three retries (`1s`, `2x` backoff, capped at `5s`), and `default-requeue-rejected=false`; after retries are exhausted the message is routed to `inventory.product-created.dlq`. Failed messages are not discarded.
 - Duplicate delivery is handled by checking `existsByProductId` and by the unique `product_id` constraint. A duplicate-key violation is logged with the `eventId` and acknowledged instead of retried.
 - Malformed events throw `IllegalArgumentException`, are retried and then dead-lettered.
-- If inventory-service is unavailable, messages remain in `inventory.product-created` and are consumed when it reconnects.
+- If inventory-service is unavailable but its queue has already been declared, messages remain in `inventory.product-created` and are consumed when it reconnects.
 - If RabbitMQ is unavailable, product creation fails (HTTP 500) and the database transaction rolls back, so no product is persisted without its event in that case.
 
 ## Dual-write problem
@@ -201,7 +201,7 @@ The tests use MySQL but do not require a running RabbitMQ broker. Inventory inte
 ## Manual verification
 
 1. Start RabbitMQ and open the management UI.
-2. Start inventory-service and product-service.
+2. Start inventory-service first, then product-service.
 3. `POST /api/products`.
 4. `GET /api/inventories/product/{id}` returns `quantity: 0`.
 5. In the UI, confirm the binding `erp.events → inventory.product-created` with routing key `product.created`.
@@ -211,6 +211,7 @@ The tests use MySQL but do not require a running RabbitMQ broker. Inventory inte
 ## Known limitations
 
 - No outbox or publisher confirms; see the dual-write section.
+- If product-service publishes before inventory-service has ever declared its queue and binding, the message is unroutable and dropped. Start inventory-service first or provision the topology separately.
 - Product updates and deletions do not publish events, so inventory is not synchronized for them.
 - One default warehouse and no stock reservation/deduction.
 - DLQ messages require manual inspection or replay.

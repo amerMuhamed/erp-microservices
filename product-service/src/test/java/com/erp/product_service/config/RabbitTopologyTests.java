@@ -7,9 +7,11 @@ import org.springframework.amqp.core.Declarables;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.core.Queue;
+import org.springframework.amqp.core.TopicExchange;
 import org.springframework.amqp.support.converter.MessageConverter;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ApplicationContext;
 
 import java.nio.charset.StandardCharsets;
 
@@ -19,34 +21,28 @@ import static org.assertj.core.api.Assertions.assertThat;
 class RabbitTopologyTests {
 
     @Autowired
-    private Declarables topology;
+    private TopicExchange eventsExchange;
+
+    @Autowired
+    private ApplicationContext applicationContext;
 
     @Autowired
     private MessageConverter messageConverter;
 
     @Test
-    void declaresDurableQueueWithDeadLetterRouting() {
-        Queue queue = topology.getDeclarablesByType(Queue.class).stream()
-                .filter(candidate -> RabbitConfig.PRODUCT_CREATED_QUEUE.equals(candidate.getName()))
-                .findFirst()
-                .orElseThrow();
-
-        assertThat(queue.isDurable()).isTrue();
-        assertThat(queue.isAutoDelete()).isFalse();
-        assertThat(queue.getArguments())
-                .containsEntry("x-dead-letter-exchange", RabbitConfig.DEAD_LETTER_EXCHANGE)
-                .containsEntry("x-dead-letter-routing-key", RabbitConfig.PRODUCT_CREATED_DLQ_ROUTING_KEY);
+    void declaresOnlyTheSharedDurableTopicExchange() {
+        assertThat(eventsExchange.getName()).isEqualTo(RabbitConfig.EVENTS_EXCHANGE);
+        assertThat(eventsExchange.getType()).isEqualTo("topic");
+        assertThat(eventsExchange.isDurable()).isTrue();
+        assertThat(eventsExchange.isAutoDelete()).isFalse();
+        assertThat(eventsExchange.isInternal()).isFalse();
     }
 
     @Test
-    void bindsQueueToTopicExchangeWithProductCreatedRoutingKey() {
-        Binding binding = topology.getDeclarablesByType(Binding.class).stream()
-                .filter(candidate -> RabbitConfig.PRODUCT_CREATED_QUEUE.equals(candidate.getDestination()))
-                .findFirst()
-                .orElseThrow();
-
-        assertThat(binding.getExchange()).isEqualTo(RabbitConfig.EVENTS_EXCHANGE);
-        assertThat(binding.getRoutingKey()).isEqualTo(RabbitConfig.PRODUCT_CREATED_ROUTING_KEY);
+    void doesNotOwnConsumerQueuesBindingsOrDeadLetterInfrastructure() {
+        assertThat(applicationContext.getBeansOfType(Queue.class)).isEmpty();
+        assertThat(applicationContext.getBeansOfType(Binding.class)).isEmpty();
+        assertThat(applicationContext.getBeansOfType(Declarables.class)).isEmpty();
     }
 
     @Test

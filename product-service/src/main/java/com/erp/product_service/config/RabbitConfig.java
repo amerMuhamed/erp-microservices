@@ -1,10 +1,6 @@
 package com.erp.product_service.config;
 
 import com.erp.product_service.event.ProductCreatedEvent;
-import org.springframework.amqp.core.BindingBuilder;
-import org.springframework.amqp.core.Declarables;
-import org.springframework.amqp.core.Queue;
-import org.springframework.amqp.core.QueueBuilder;
 import org.springframework.amqp.core.TopicExchange;
 import org.springframework.amqp.support.converter.JacksonJsonMessageConverter;
 import org.springframework.amqp.support.converter.MessageConverter;
@@ -16,30 +12,11 @@ import tools.jackson.databind.json.JsonMapper;
 public class RabbitConfig {
 
     public static final String EVENTS_EXCHANGE = "erp.events";
-    public static final String DEAD_LETTER_EXCHANGE = "erp.events.dlx";
-    public static final String PRODUCT_CREATED_QUEUE = "inventory.product-created";
     public static final String PRODUCT_CREATED_ROUTING_KEY = "product.created";
-    public static final String PRODUCT_CREATED_DLQ = "inventory.product-created.dlq";
-    public static final String PRODUCT_CREATED_DLQ_ROUTING_KEY = "inventory.product-created.dlq";
 
     @Bean
-    public Declarables productEventsTopology() {
-        TopicExchange events = new TopicExchange(EVENTS_EXCHANGE, true, false);
-        TopicExchange deadLetter = new TopicExchange(DEAD_LETTER_EXCHANGE, true, false);
-        Queue productCreatedQueue = QueueBuilder.durable(PRODUCT_CREATED_QUEUE)
-                .deadLetterExchange(DEAD_LETTER_EXCHANGE)
-                .deadLetterRoutingKey(PRODUCT_CREATED_DLQ_ROUTING_KEY)
-                .build();
-        Queue productCreatedDlq = QueueBuilder.durable(PRODUCT_CREATED_DLQ).build();
-
-        return new Declarables(
-                events,
-                deadLetter,
-                productCreatedQueue,
-                productCreatedDlq,
-                BindingBuilder.bind(productCreatedQueue).to(events).with(PRODUCT_CREATED_ROUTING_KEY),
-                BindingBuilder.bind(productCreatedDlq).to(deadLetter).with(PRODUCT_CREATED_DLQ_ROUTING_KEY)
-        );
+    public TopicExchange eventsExchange() {
+        return new TopicExchange(EVENTS_EXCHANGE, true, false);
     }
 
     @Bean
