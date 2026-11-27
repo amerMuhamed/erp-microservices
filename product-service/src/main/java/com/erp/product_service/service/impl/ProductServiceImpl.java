@@ -1,0 +1,97 @@
+package com.erp.product_service.service.impl;
+
+import com.erp.product_service.dto.ProductRequest;
+import com.erp.product_service.dto.ProductResponse;
+import com.erp.product_service.entity.Product;
+import com.erp.product_service.exception.DuplicateProductSkuException;
+import com.erp.product_service.exception.ProductNotFoundException;
+import com.erp.product_service.messaging.ProductEventPublisher;
+import com.erp.product_service.repository.ProductRepository;
+import com.erp.product_service.service.ProductService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+
+@Service
+@RequiredArgsConstructor
+@Transactional(readOnly = true)
+public class ProductServiceImpl implements ProductService {
+
+    private final ProductRepository productRepository;
+    private final ProductEventPublisher productEventPublisher;
+
+    @Override
+    @Transactional
+    public ProductResponse create(ProductRequest request) {
+        String sku = normalizeRequired(request.sku());
+        if (productRepository.existsBySku(sku)) {
+            throw new DuplicateProductSkuException(sku);
+        }
+
+        Product product = new Product(
+                normalizeRequired(request.name()),
+                sku,
+                normalizeOptional(request.description()),
+                request.price()
+        );
+        Product saved = productRepository.save(product);
+
+        productEventPublisher.publishProductCreated(saved.getId());
+
+        return ProductResponse.from(saved);
+    }
+
+    @Override
+    public List<ProductResponse> findAll() {
+        return productRepository.findAllByOrderByIdAsc().stream()
+                .map(ProductResponse::from)
+                .toList();
+    }
+
+    @Override
+    public ProductResponse findById(Long id) {
+        return ProductResponse.from(getProductOrThrow(id));
+    }
+
+    @Override
+    @Transactional
+    public ProductResponse update(Long id, ProductRequest request) {
+        Product product = getProductOrThrow(id);
+        String sku = normalizeRequired(request.sku());
+        if (productRepository.existsBySkuAndIdNot(sku, id)) {
+            throw new DuplicateProductSkuException(sku);
+        }
+
+        product.setName(normalizeRequired(request.name()));
+        product.setSku(sku);
+        product.setDescription(normalizeOptional(request.description()));
+        product.setPrice(request.price());
+
+        return ProductResponse.from(productRepository.saveAndFlush(product));
+    }
+
+    @Override
+    @Transactional
+    public void delete(Long id) {
+        productRepository.delete(getProductOrThrow(id));
+    }
+
+    private Product getProductOrThrow(Long id) {
+        return productRepository.findById(id)
+                .orElseThrow(() -> new ProductNotFoundException(id));
+    }
+
+    private static String normalizeRequired(String value) {
+        return value == null ? null : value.trim();
+    }
+
+    private static String normalizeOptional(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+}
