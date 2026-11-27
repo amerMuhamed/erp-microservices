@@ -101,7 +101,7 @@ Use JDK 21 and provide the database password.
 
 ```powershell
 $env:JAVA_HOME = 'C:\Program Files\Java\jdk-21.0.10'
-$env:DB_PASSWORD = 'root123'
+$env:DB_PASSWORD = 'change-me'
 
 cd inventory-service
 .\mvnw.cmd spring-boot:run
@@ -109,7 +109,7 @@ cd inventory-service
 
 ```powershell
 $env:JAVA_HOME = 'C:\Program Files\Java\jdk-21.0.10'
-$env:DB_PASSWORD = 'root123'
+$env:DB_PASSWORD = 'change-me'
 
 cd product-service
 .\mvnw.cmd spring-boot:run
@@ -191,7 +191,7 @@ A transactional outbox solves this: store the event in the product database in t
 
 ```powershell
 $env:JAVA_HOME = 'C:\Program Files\Java\jdk-21.0.10'
-$env:DB_PASSWORD = 'root123'
+$env:DB_PASSWORD = 'change-me'
 cd product-service; .\mvnw.cmd test
 cd ..\inventory-service; .\mvnw.cmd test
 ```
