@@ -1,0 +1,217 @@
+# ERP Microservices
+
+Spring Boot microservices for an ERP platform. Each service owns its database; services communicate over REST or RabbitMQ, never through shared tables or JPA relationships.
+
+| Service | Port | Database | Communication |
+|---|---|---|---|
+| organization-service | 8081 | `erp_organization_db` | REST (consumed by supplier-service) |
+| supplier-service | 8082 | `erp_supplier_db` | REST → organization-service |
+| product-service | 8083 | `erp_product_db` | Publishes RabbitMQ events |
+| inventory-service | 8084 | `erp_inventory_db` | Consumes RabbitMQ events |
+
+Java 21 and Spring Boot 4.1.1 are used by every service.
+
+## Product → Inventory event flow
+
+```
+POST /api/products
+        │
+        ▼
+product-service ── save product (own DB)
+        │
+        ▼
+erp.events (topic exchange) ── routing key: product.created
+        │
+        ▼
+inventory.product-created (durable queue)
+        │
+        ▼
+inventory-service ── create inventory row (quantity 0)
+```
+
+No synchronous call exists between product-service and inventory-service. There is no shared Maven module, so `ProductCreatedEvent` is defined independently in each service with the same JSON shape:
+
+```json
+{
+  "eventId": "6f1c9f1e-4d1a-4f0e-9f8a-2f6a1b7c8d90",
+  "productId": 42,
+  "eventType": "PRODUCT_CREATED",
+  "occurredAt": "2026-11-07T10:15:30Z"
+}
+```
+
+## RabbitMQ topology
+
+| Entity | Name | Notes |
+|---|---|---|
+| Exchange | `erp.events` | topic, durable |
+| Routing key | `product.created` | |
+| Queue | `inventory.product-created` | durable, dead-letter enabled |
+| Dead-letter exchange | `erp.events.dlx` | topic, durable |
+| Dead-letter queue | `inventory.product-created.dlq` | durable |
+
+Both services declare the same topology idempotently. This keeps the queue available even when inventory-service starts after product-service, so messages are not lost during startup order changes.
+
+## Prerequisites
+
+- JDK 21
+- MySQL 8+ running on `localhost:3306`
+- Docker (for RabbitMQ)
+
+## Database setup
+
+```sql
+CREATE DATABASE IF NOT EXISTS erp_product_db
+    CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+CREATE DATABASE IF NOT EXISTS erp_inventory_db
+    CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+```
+
+Tables are created by Hibernate (`spring.jpa.hibernate.ddl-auto=update`).
+
+## Environment variables
+
+Copy `.env.example` to `.env` for Docker Compose, and export the same values for the Java processes.
+
+| Variable | Default | Used by |
+|---|---|---|
+| `DB_URL` | `jdbc:mysql://localhost:3306/erp_product_db` / `.../erp_inventory_db` | services |
+| `DB_USERNAME` | `root` | services |
+| `DB_PASSWORD` | empty | services |
+| `RABBITMQ_HOST` | `localhost` | services |
+| `RABBITMQ_PORT` | `5672` | services |
+| `RABBITMQ_USERNAME` | `erp` | services, compose |
+| `RABBITMQ_PASSWORD` | `erp` | services, compose |
+
+No production secret is committed. Set `DB_PASSWORD` and RabbitMQ credentials through the environment.
+
+## Run RabbitMQ
+
+```powershell
+docker compose up -d rabbitmq
+```
+
+- AMQP: `localhost:5672`
+- Management UI: <http://localhost:15672> (`erp` / `erp` by default)
+
+## Run the services
+
+Use JDK 21 and provide the database password.
+
+```powershell
+$env:JAVA_HOME = 'C:\Program Files\Java\jdk-21.0.10'
+$env:DB_PASSWORD = 'root123'
+
+cd inventory-service
+.\mvnw.cmd spring-boot:run
+```
+
+```powershell
+$env:JAVA_HOME = 'C:\Program Files\Java\jdk-21.0.10'
+$env:DB_PASSWORD = 'root123'
+
+cd product-service
+.\mvnw.cmd spring-boot:run
+```
+
+Start inventory-service before or after product-service; the durable queue preserves messages while the consumer is down.
+
+Existing services keep their current configuration:
+
+```powershell
+cd organization-service
+.\mvnw.cmd spring-boot:run
+```
+
+```powershell
+cd supplier-service
+.\mvnw.cmd spring-boot:run
+```
+
+supplier-service validates organizations through `http://localhost:8081` when creating a supplier, so start organization-service first for that flow.
+
+## REST API
+
+### product-service (`8083`)
+
+| Method | Path | Description |
+|---|---|---|
+| POST | `/api/products` | Create a product and publish `ProductCreatedEvent` |
+| GET | `/api/products` | List products |
+| GET | `/api/products/{id}` | Get a product |
+| PUT | `/api/products/{id}` | Replace a product |
+| DELETE | `/api/products/{id}` | Delete a product |
+
+Create example:
+
+```bash
+curl -i -X POST http://localhost:8083/api/products \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Laptop","sku":"SKU-001","description":"Business laptop","price":1499.99}'
+```
+
+`sku` is unique. Duplicate SKUs return `409`.
+
+### inventory-service (`8084`)
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/inventories/{id}` | Get inventory by id |
+| GET | `/api/inventories/product/{productId}` | Get the inventory of a product |
+| PATCH | `/api/inventories/{id}` | Update quantity |
+
+```bash
+curl -X PATCH http://localhost:8084/api/inventories/1 \
+  -H "Content-Type: application/json" \
+  -d '{"quantity":25}'
+```
+
+A product has at most one inventory record, enforced by a unique constraint on `product_id`.
+
+## Reliability
+
+- Exchange, queues and messages are durable/persistent.
+- The consumer uses automatic acknowledgement, three retries (`1s`, `2x` backoff, capped at `5s`), and `default-requeue-rejected=false`; after retries are exhausted the message is routed to `inventory.product-created.dlq`. Failed messages are not discarded.
+- Duplicate delivery is handled by checking `existsByProductId` and by the unique `product_id` constraint. A duplicate-key violation is logged with the `eventId` and acknowledged instead of retried.
+- Malformed events throw `IllegalArgumentException`, are retried and then dead-lettered.
+- If inventory-service is unavailable, messages remain in `inventory.product-created` and are consumed when it reconnects.
+- If RabbitMQ is unavailable, product creation fails (HTTP 500) and the database transaction rolls back, so no product is persisted without its event in that case.
+
+## Dual-write problem
+
+Product persistence and event publication are two separate systems. This implementation publishes the event immediately after saving the product, inside the same transaction. That closes the common failure mode (broker down → save rolled back), but it cannot make both writes atomic:
+
+- The broker may accept the message and the database commit may still fail afterwards; the event then references a product that does not exist.
+- A connection failure after the broker accepted the message but before the producer observed success can lose the event while the product commit succeeds.
+
+A transactional outbox solves this: store the event in the product database in the same local transaction as the product, then a relay publishes stored events and marks them as sent. Consumers stay idempotent. Publisher confirms and outbox cleanup would be part of that change. The outbox is intentionally not implemented yet.
+
+## Tests
+
+```powershell
+$env:JAVA_HOME = 'C:\Program Files\Java\jdk-21.0.10'
+$env:DB_PASSWORD = 'root123'
+cd product-service; .\mvnw.cmd test
+cd ..\inventory-service; .\mvnw.cmd test
+```
+
+The tests use MySQL but do not require a running RabbitMQ broker. Inventory integration tests disable the listener container with the `test` profile.
+
+## Manual verification
+
+1. Start RabbitMQ and open the management UI.
+2. Start inventory-service and product-service.
+3. `POST /api/products`.
+4. `GET /api/inventories/product/{id}` returns `quantity: 0`.
+5. In the UI, confirm the binding `erp.events → inventory.product-created` with routing key `product.created`.
+6. Stop inventory-service, create another product, and confirm a message waits in `inventory.product-created`. Start inventory-service again and confirm the inventory row is created.
+7. Inspect `inventory.product-created.dlq` for messages that exhausted retries.
+
+## Known limitations
+
+- No outbox or publisher confirms; see the dual-write section.
+- Product updates and deletions do not publish events, so inventory is not synchronized for them.
+- One default warehouse and no stock reservation/deduction.
+- DLQ messages require manual inspection or replay.
+- The event contract is duplicated in both services because the repository has no shared module or parent POM.
