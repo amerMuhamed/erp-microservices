@@ -3,6 +3,7 @@ package com.erp.product_service;
 import com.erp.product_service.entity.OutboxEvent;
 import com.erp.product_service.entity.OutboxStatus;
 import com.erp.product_service.entity.Product;
+import com.erp.product_service.event.OutboxEventCommittedEvent;
 import com.erp.product_service.repository.OutboxEventRepository;
 import com.erp.product_service.repository.ProductRepository;
 import org.junit.jupiter.api.Test;
@@ -10,6 +11,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.event.ApplicationEvents;
+import org.springframework.test.context.event.RecordApplicationEvents;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -28,6 +31,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest(properties = "app.outbox.enabled=false")
 @AutoConfigureMockMvc
 @Transactional
+@RecordApplicationEvents
 class ProductApiIntegrationTests {
 
     @Autowired
@@ -38,6 +42,9 @@ class ProductApiIntegrationTests {
 
     @Autowired
     private OutboxEventRepository outboxEventRepository;
+
+    @Autowired
+    private ApplicationEvents applicationEvents;
 
     @Test
     void createProductReturnsCreatedProductAndStoresPendingOutboxEvent() throws Exception {
@@ -75,6 +82,10 @@ class ProductApiIntegrationTests {
         assertThat(outboxEvent.getPayload())
                 .contains(outboxEvent.getEventId())
                 .contains("\"productId\":" + product.getId());
+
+        assertThat(applicationEvents.stream(OutboxEventCommittedEvent.class))
+                .extracting(OutboxEventCommittedEvent::eventId)
+                .containsExactly(outboxEvent.getEventId());
     }
 
     @Test
