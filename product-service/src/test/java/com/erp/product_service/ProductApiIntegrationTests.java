@@ -1,21 +1,22 @@
 package com.erp.product_service;
 
+import com.erp.product_service.entity.OutboxEvent;
+import com.erp.product_service.entity.OutboxStatus;
 import com.erp.product_service.entity.Product;
-import com.erp.product_service.messaging.ProductEventPublisher;
+import com.erp.product_service.repository.OutboxEventRepository;
 import com.erp.product_service.repository.ProductRepository;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -24,7 +25,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest
+@SpringBootTest(properties = "app.outbox.enabled=false")
 @AutoConfigureMockMvc
 @Transactional
 class ProductApiIntegrationTests {
@@ -35,11 +36,11 @@ class ProductApiIntegrationTests {
     @Autowired
     private ProductRepository productRepository;
 
-    @MockitoBean
-    private ProductEventPublisher productEventPublisher;
+    @Autowired
+    private OutboxEventRepository outboxEventRepository;
 
     @Test
-    void createProductReturnsCreatedProductAndPublishesEvent() throws Exception {
+    void createProductReturnsCreatedProductAndStoresPendingOutboxEvent() throws Exception {
         mockMvc.perform(post("/api/products")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
@@ -60,7 +61,20 @@ class ProductApiIntegrationTests {
                 .andExpect(jsonPath("$.createdAt").exists())
                 .andExpect(jsonPath("$.updatedAt").exists());
 
-        verify(productEventPublisher).publishProductCreated(anyLong());
+        Product product = productRepository.findBySku("SKU-100").orElseThrow();
+        List<OutboxEvent> events = outboxEventRepository.findAll().stream()
+                .filter(event -> product.getId().equals(event.getAggregateId()))
+                .toList();
+
+        assertThat(events).hasSize(1);
+        OutboxEvent outboxEvent = events.getFirst();
+        assertThat(outboxEvent.getEventType()).isEqualTo("PRODUCT_CREATED");
+        assertThat(outboxEvent.getStatus()).isEqualTo(OutboxStatus.PENDING);
+        assertThat(outboxEvent.getAttempts()).isZero();
+        assertThat(outboxEvent.getPublishedAt()).isNull();
+        assertThat(outboxEvent.getPayload())
+                .contains(outboxEvent.getEventId())
+                .contains("\"productId\":" + product.getId());
     }
 
     @Test

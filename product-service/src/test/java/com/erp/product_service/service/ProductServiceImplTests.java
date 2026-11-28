@@ -2,17 +2,22 @@ package com.erp.product_service.service;
 
 import com.erp.product_service.dto.ProductRequest;
 import com.erp.product_service.dto.ProductResponse;
+import com.erp.product_service.entity.OutboxEvent;
+import com.erp.product_service.entity.OutboxStatus;
 import com.erp.product_service.entity.Product;
+import com.erp.product_service.event.ProductCreatedEvent;
 import com.erp.product_service.exception.DuplicateProductSkuException;
 import com.erp.product_service.exception.ProductNotFoundException;
-import com.erp.product_service.messaging.ProductEventPublisher;
+import com.erp.product_service.repository.OutboxEventRepository;
 import com.erp.product_service.repository.ProductRepository;
 import com.erp.product_service.service.impl.ProductServiceImpl;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
 import java.util.Optional;
@@ -35,13 +40,19 @@ class ProductServiceImplTests {
     private ProductRepository productRepository;
 
     @Mock
-    private ProductEventPublisher productEventPublisher;
+    private OutboxEventRepository outboxEventRepository;
 
-    @InjectMocks
+    private final JsonMapper jsonMapper = JsonMapper.builder().build();
+
     private ProductServiceImpl productService;
 
+    @BeforeEach
+    void setUp() {
+        productService = new ProductServiceImpl(productRepository, outboxEventRepository, jsonMapper);
+    }
+
     @Test
-    void createPersistsProductAndPublishesEvent() {
+    void createPersistsProductAndPendingOutboxEvent() {
         given(productRepository.existsBySku("SKU-001")).willReturn(false);
         given(productRepository.save(any(Product.class))).willAnswer(invocation -> {
             Product product = invocation.getArgument(0);
@@ -55,18 +66,34 @@ class ProductServiceImplTests {
         assertThat(response.name()).isEqualTo("Laptop");
         assertThat(response.sku()).isEqualTo("SKU-001");
         assertThat(response.price()).isEqualByComparingTo("1499.99");
-        verify(productEventPublisher).publishProductCreated(10L);
+
+        ArgumentCaptor<OutboxEvent> captor = ArgumentCaptor.forClass(OutboxEvent.class);
+        verify(outboxEventRepository).save(captor.capture());
+        OutboxEvent outboxEvent = captor.getValue();
+        assertThat(outboxEvent.getEventId()).isNotBlank();
+        assertThat(outboxEvent.getEventType()).isEqualTo(ProductCreatedEvent.EVENT_TYPE);
+        assertThat(outboxEvent.getAggregateId()).isEqualTo(10L);
+        assertThat(outboxEvent.getPayload())
+                .contains(outboxEvent.getEventId())
+                .contains("\"productId\":10")
+                .contains("\"eventType\":\"PRODUCT_CREATED\"")
+                .containsPattern("\"occurredAt\":\"\\d{4}-\\d{2}-\\d{2}T");
+        assertThat(outboxEvent.getStatus()).isEqualTo(OutboxStatus.PENDING);
+        assertThat(outboxEvent.getAttempts()).isZero();
+        assertThat(outboxEvent.getCreatedAt()).isNotNull();
+        assertThat(outboxEvent.getPublishedAt()).isNull();
+        assertThat(outboxEvent.getLockedUntil()).isNull();
     }
 
     @Test
-    void createRejectsDuplicateSkuWithoutPublishing() {
+    void createRejectsDuplicateSkuWithoutPersistingOutboxEvent() {
         given(productRepository.existsBySku("SKU-001")).willReturn(true);
 
         assertThatThrownBy(() -> productService.create(REQUEST))
                 .isInstanceOf(DuplicateProductSkuException.class);
 
         verify(productRepository, never()).save(any(Product.class));
-        verifyNoInteractions(productEventPublisher);
+        verifyNoInteractions(outboxEventRepository);
     }
 
     @Test
