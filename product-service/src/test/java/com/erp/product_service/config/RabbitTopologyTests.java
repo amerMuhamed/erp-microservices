@@ -17,7 +17,7 @@ import java.nio.charset.StandardCharsets;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@SpringBootTest
+@SpringBootTest(properties = "app.outbox.enabled=false")
 class RabbitTopologyTests {
 
     @Autowired
