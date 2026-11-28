@@ -5,6 +5,7 @@ import com.erp.product_service.dto.ProductResponse;
 import com.erp.product_service.entity.OutboxEvent;
 import com.erp.product_service.entity.OutboxStatus;
 import com.erp.product_service.entity.Product;
+import com.erp.product_service.event.OutboxEventCommittedEvent;
 import com.erp.product_service.event.ProductCreatedEvent;
 import com.erp.product_service.exception.DuplicateProductSkuException;
 import com.erp.product_service.exception.ProductNotFoundException;
@@ -17,6 +18,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
@@ -42,13 +44,21 @@ class ProductServiceImplTests {
     @Mock
     private OutboxEventRepository outboxEventRepository;
 
+    @Mock
+    private ApplicationEventPublisher applicationEventPublisher;
+
     private final JsonMapper jsonMapper = JsonMapper.builder().build();
 
     private ProductServiceImpl productService;
 
     @BeforeEach
     void setUp() {
-        productService = new ProductServiceImpl(productRepository, outboxEventRepository, jsonMapper);
+        productService = new ProductServiceImpl(
+                productRepository,
+                outboxEventRepository,
+                jsonMapper,
+                applicationEventPublisher
+        );
     }
 
     @Test
@@ -59,6 +69,8 @@ class ProductServiceImplTests {
             product.setId(10L);
             return product;
         });
+        given(outboxEventRepository.save(any(OutboxEvent.class)))
+                .willAnswer(invocation -> invocation.getArgument(0));
 
         ProductResponse response = productService.create(REQUEST);
 
@@ -83,6 +95,11 @@ class ProductServiceImplTests {
         assertThat(outboxEvent.getCreatedAt()).isNotNull();
         assertThat(outboxEvent.getPublishedAt()).isNull();
         assertThat(outboxEvent.getLockedUntil()).isNull();
+
+        ArgumentCaptor<OutboxEventCommittedEvent> eventCaptor =
+                ArgumentCaptor.forClass(OutboxEventCommittedEvent.class);
+        verify(applicationEventPublisher).publishEvent(eventCaptor.capture());
+        assertThat(eventCaptor.getValue().eventId()).isEqualTo(outboxEvent.getEventId());
     }
 
     @Test
@@ -93,7 +110,7 @@ class ProductServiceImplTests {
                 .isInstanceOf(DuplicateProductSkuException.class);
 
         verify(productRepository, never()).save(any(Product.class));
-        verifyNoInteractions(outboxEventRepository);
+        verifyNoInteractions(outboxEventRepository, applicationEventPublisher);
     }
 
     @Test

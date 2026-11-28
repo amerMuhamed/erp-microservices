@@ -4,6 +4,7 @@ import com.erp.product_service.dto.ProductRequest;
 import com.erp.product_service.dto.ProductResponse;
 import com.erp.product_service.entity.OutboxEvent;
 import com.erp.product_service.entity.Product;
+import com.erp.product_service.event.OutboxEventCommittedEvent;
 import com.erp.product_service.event.ProductCreatedEvent;
 import com.erp.product_service.exception.DuplicateProductSkuException;
 import com.erp.product_service.exception.ProductNotFoundException;
@@ -11,6 +12,7 @@ import com.erp.product_service.repository.OutboxEventRepository;
 import com.erp.product_service.repository.ProductRepository;
 import com.erp.product_service.service.ProductService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.json.JsonMapper;
@@ -25,6 +27,7 @@ public class ProductServiceImpl implements ProductService {
     private final ProductRepository productRepository;
     private final OutboxEventRepository outboxEventRepository;
     private final JsonMapper jsonMapper;
+    private final ApplicationEventPublisher applicationEventPublisher;
 
     @Override
     @Transactional
@@ -44,12 +47,13 @@ public class ProductServiceImpl implements ProductService {
 
         ProductCreatedEvent event = ProductCreatedEvent.of(saved.getId());
         String payload = jsonMapper.writeValueAsString(event);
-        outboxEventRepository.save(new OutboxEvent(
+        OutboxEvent outboxEvent = outboxEventRepository.save(new OutboxEvent(
                 event.eventId().toString(),
                 event.eventType(),
                 event.productId(),
                 payload
         ));
+        applicationEventPublisher.publishEvent(new OutboxEventCommittedEvent(outboxEvent.getEventId()));
 
         return ProductResponse.from(saved);
     }
