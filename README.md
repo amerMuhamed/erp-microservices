@@ -20,7 +20,8 @@ POST /api/products
 product-service ── save product + outbox event (one local transaction, own DB)
         │
         ▼
-outbox worker ── publish stored event (publisher confirms + returns)
+outbox worker ── after-commit notification + scheduled fallback
+        │          publish stored event (publisher confirms + returns)
         │
         ▼
 erp.events (topic exchange) ── routing key: product.created
@@ -177,8 +178,8 @@ A product has at most one inventory record, enforced by a unique constraint on `
 ## Reliability
 
 - Exchange, queues and messages are durable/persistent.
-- `product-service` stores each `ProductCreatedEvent` in `outbox_events` in the same transaction as the product. A scheduled worker publishes pending rows and marks them `PUBLISHED` only after a positive publisher confirm with no returned/unroutable message.
-- If RabbitMQ is unavailable, product creation still succeeds and the outbox row remains `PENDING` with the error and attempt count recorded. It is retried on the next worker run, so the product is not lost and the event is not silently discarded.
+- `product-service` stores each `ProductCreatedEvent` in `outbox_events` in the same transaction as the product. An after-commit application notification asynchronously wakes the publisher worker, while the scheduled worker remains the fallback. Both use the same atomic claim and publish logic, and mark rows `PUBLISHED` only after a positive publisher confirm with no returned/unroutable message.
+- If RabbitMQ is unavailable, product creation still succeeds and the outbox row remains `PENDING` with the error and attempt count recorded. It is retried by a later notification or scheduled run, so the product is not lost and the event is not silently discarded.
 - The consumer uses automatic acknowledgement, three retries (`1s`, `2x` backoff, capped at `5s`), and `default-requeue-rejected=false`; after retries are exhausted the message is routed to `inventory.product-created.dlq`. Failed messages are not discarded.
 - Duplicate delivery is handled by checking `existsByProductId` and by the unique `product_id` constraint. A duplicate-key violation is logged with the `eventId` and acknowledged instead of retried.
 - Malformed events throw `IllegalArgumentException`, are retried and then dead-lettered.
@@ -190,11 +191,12 @@ A product has at most one inventory record, enforced by a unique constraint on `
 Product persistence and event publication are separate systems, so they cannot share a transaction. `product-service` now uses a transactional outbox:
 
 - The product and its `ProductCreatedEvent` are written to the same local database in one transaction.
-- A scheduled worker publishes committed outbox rows asynchronously with publisher confirms and mandatory returns.
+- After a successful commit, an application notification triggers an asynchronous worker run; the existing scheduled worker remains the fallback for lost notifications, crashes, and restarts.
+- Both triggers call the same worker and use the same atomic claim, publisher confirms, and mandatory-return handling.
 - A row is marked `PUBLISHED` only after a positive confirm and confirmation that the message was not returned as unroutable.
 - Publishing failures leave the row `PENDING`, record the error, and increment the attempt count.
 
-This removes the broker-availability coupling from product creation. It does not create cross-service atomicity, and it does not guarantee exactly-once delivery. A successful publish followed by a failure to update the outbox row produces a duplicate on retry; the stable `eventId` and the inventory-service idempotency handling make that safe.
+This removes the broker-availability coupling from product creation. It does not create cross-service atomicity, and it does not guarantee exactly-once delivery. A successful publish followed by a failure to update the outbox row produces a duplicate on retry; the stable `eventId` and the inventory-service idempotency handling make that safe. Application notifications are only wake-up signals; the database outbox remains the source of truth.
 
 See [docs/transactional-outbox.md](docs/transactional-outbox.md) for the lifecycle, confirms, retries, and manual verification steps.
 
@@ -207,7 +209,7 @@ cd product-service; .\mvnw.cmd test
 cd ..\inventory-service; .\mvnw.cmd test
 ```
 
-The tests use MySQL but do not require a running RabbitMQ broker. Product tests disable the outbox scheduler with `app.outbox.enabled=false`; inventory integration tests disable the listener container with the `test` profile.
+The tests use MySQL but do not require a running RabbitMQ broker. Most product tests disable the outbox worker with `app.outbox.enabled=false`; the hybrid notification tests enable it with a mocked publisher so they can verify the after-commit and fallback paths. Inventory integration tests disable the listener container with the `test` profile.
 
 ## Manual verification
 
@@ -218,14 +220,17 @@ The tests use MySQL but do not require a running RabbitMQ broker. Product tests 
 5. In the UI, confirm the binding `erp.events → inventory.product-created` with routing key `product.created`.
 6. Stop inventory-service, create another product, and confirm a message waits in `inventory.product-created`. Start inventory-service again and confirm the inventory row is created.
 7. Inspect `inventory.product-created.dlq` for messages that exhausted retries.
-8. Stop RabbitMQ, create a product, and confirm it returns `201` while its `outbox_events` row stays `PENDING`. Start RabbitMQ and confirm the row becomes `PUBLISHED` and the inventory row appears.
-9. If the inventory queue does not exist, the outbox row remains `PENDING` with an unroutable error instead of being discarded.
+8. With RabbitMQ running, create a product and confirm its outbox row becomes `PUBLISHED` immediately through the after-commit notification, without waiting for the polling interval.
+9. Stop RabbitMQ, create a product, and confirm it returns `201` while its `outbox_events` row stays `PENDING`. Start RabbitMQ and confirm the scheduled fallback publishes the row within the configured interval and the inventory row appears.
+10. If the inventory queue does not exist, the outbox row remains `PENDING` with an unroutable error instead of being discarded.
 
 ## Known limitations
 
 - Outbox delivery is at-least-once; a publish can be retried after a successful send if marking it published fails.
 - Published outbox rows are retained; there is no cleanup or archival job yet.
 - Failed outbox rows are retried indefinitely at the fixed worker interval; there is no max-attempt or outbox dead-letter policy.
+- After-commit notifications are in-memory and best-effort. A lost, delayed, or rejected notification is recovered by scheduled polling, not by retrying the notification.
+- Multiple notifications can cause redundant pending-row scans; the atomic claim still prevents concurrent publication of the same row.
 - If product-service publishes before inventory-service has ever declared its queue and binding, the message is returned as unroutable and the outbox row stays `PENDING` until the queue exists. Start inventory-service first or provision the topology separately.
 - Product updates and deletions do not publish events, so inventory is not synchronized for them.
 - One default warehouse and no stock reservation/deduction.

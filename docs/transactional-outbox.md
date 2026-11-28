@@ -2,6 +2,106 @@
 
 This document describes the transactional outbox implementation used by `product-service` to publish `ProductCreatedEvent` reliably without making product creation depend on RabbitMQ availability.
 
+The implementation uses a **hybrid delivery model**: an after-commit application notification wakes an asynchronous worker immediately, while the existing scheduled worker remains the fallback that recovers anything the notification misses. MySQL remains the source of truth in both paths.
+
+## Hybrid delivery: notification plus polling
+
+There are two triggers for the same publishing logic:
+
+1. **Normal path:** when a product transaction commits, `ProductServiceImpl` has already published an `OutboxEventCommittedEvent` inside that transaction. A `@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)` listener receives the event only after a successful commit and asks an `@Async` trigger to run `OutboxPublisherWorker.publishPendingEvents()` immediately.
+2. **Fallback path:** the existing `@Scheduled` worker continues to run every `app.outbox.publish-interval-ms` and processes any rows still `PENDING`.
+
+The notification is only a wake-up signal. It is not durable and does not carry the authoritative event data. The worker always reloads pending rows from MySQL, claims them atomically, and publishes the stored payload.
+
+### Why hybrid?
+
+Polling alone adds latency up to the polling interval. Notifications alone are unsafe because an in-memory notification can be lost when the application crashes, restarts, or rejects a task. Combining them gives low normal latency without giving up the outbox's recovery guarantee.
+
+| | After-commit notification | Scheduled polling |
+|---|---|---|
+| Trigger | successful database commit | fixed timer |
+| Typical latency | immediate | up to `app.outbox.publish-interval-ms` |
+| Durability | none; in-memory only | database-driven |
+| Role | fast path | guaranteed fallback |
+| If it fails | row remains `PENDING` | retries the row later |
+
+### Complete hybrid flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant P as ProductService
+    participant DB as MySQL outbox
+    participant EP as ApplicationEventPublisher
+    participant L as OutboxEventNotificationListener
+    participant A as OutboxProcessingTrigger
+    participant W as OutboxPublisherWorker
+    participant R as RabbitMQ
+
+    C->>P: POST /api/products
+    P->>DB: BEGIN; insert product + PENDING outbox row
+    P->>EP: publish OutboxEventCommittedEvent
+    P->>DB: COMMIT
+    Note over EP,L: listener runs only after a successful commit
+    EP-->>L: OutboxEventCommittedEvent
+    L->>A: trigger(eventId)
+    A->>W: publishPendingEvents() asynchronously
+    W->>DB: find pending rows + atomic claim
+    W->>R: publish stored payload
+    R-->>W: ack / nack / returned message
+    W->>DB: mark PUBLISHED or keep PENDING
+
+    loop fallback every app.outbox.publish-interval-ms
+        W->>DB: find pending rows + atomic claim
+        W->>R: publish stored payload
+        R-->>W: ack / nack / returned message
+        W->>DB: mark PUBLISHED or keep PENDING
+    end
+```
+
+### Transaction boundaries
+
+- The product row and the outbox row are written in one local transaction.
+- The application event is published inside that transaction, but the listener is registered for `AFTER_COMMIT`. A rollback does not invoke it.
+- The listener only schedules work. The `@Async` trigger and the RabbitMQ publish run after the transaction has completed.
+- The worker claims a row in its own short transaction, commits, and then performs the network call. No database transaction is held while waiting for a publisher confirm.
+- If the asynchronous executor rejects a task, the listener logs the failure instead of propagating it into the already-committed request. The row stays `PENDING` for polling.
+
+### Crash and failure behavior
+
+- **Crash after commit, before the listener:** the outbox row is already committed. Scheduled polling finds it later.
+- **Notification lost or rejected:** the row remains `PENDING`; scheduled polling recovers it.
+- **Crash during publishing:** the claim lease expires and a later trigger can claim the row again.
+- **Broker accepts the message but the `PUBLISHED` update fails:** the row is retried with the same `eventId`, so delivery remains at-least-once.
+- **RabbitMQ unavailable:** both triggers leave the row `PENDING` with the error and increment the attempt count.
+
+### Why the database remains the source of truth
+
+The notification contains only an `eventId` for diagnostics. It never replaces the outbox row and is never used as the payload source. If the notification is duplicated, delayed, or lost, the worker still reads the committed row. If the application restarts, the in-memory notification is gone but the row is not.
+
+### Concurrency and the claim
+
+Both triggers call the same `publishPendingEvents()` method. They may fetch the same batch concurrently, but the claim is a conditional update:
+
+```sql
+UPDATE outbox_events
+SET locked_until = :lease, attempts = attempts + 1
+WHERE id = :id
+  AND status = 'PENDING'
+  AND (locked_until IS NULL OR locked_until < :now)
+```
+
+Only one update changes a row. The other trigger skips it, so the same event is not published concurrently under normal claim conditions. The batch size and lease configuration are unchanged.
+
+### Limitations of in-memory notifications
+
+- They are best-effort and do not survive an application restart.
+- They are local to one application instance; another instance relies on polling.
+- They provide no ordering guarantee; the worker still processes rows in database order within a batch.
+- Multiple product creations can enqueue multiple asynchronous runs. They are safe because of the claim, but they can cause redundant pending-row queries.
+- The bounded executor can reject work under load; rejection is logged and polling recovers the event.
+
 ## 1. The problem with the original implementation
 
 Originally, `ProductServiceImpl.create()` saved the product and immediately published the event:
@@ -30,20 +130,23 @@ public ProductResponse create(ProductRequest request) {
 
     ProductCreatedEvent event = ProductCreatedEvent.of(saved.getId());
     String payload = jsonMapper.writeValueAsString(event);
-    outboxEventRepository.save(new OutboxEvent(
+    OutboxEvent outboxEvent = outboxEventRepository.save(new OutboxEvent(
             event.eventId().toString(),
             event.eventType(),
             event.productId(),
             payload
     ));
+    applicationEventPublisher.publishEvent(
+            new OutboxEventCommittedEvent(outboxEvent.getEventId())
+    );
 
     return ProductResponse.from(saved);
 }
 ```
 
-The product and the event are committed or rolled back together. Product creation no longer opens a RabbitMQ connection.
+The product and the event are committed or rolled back together. Product creation no longer opens a RabbitMQ connection. The application event is also part of the transaction, but its listener only runs after commit.
 
-A separate `OutboxPublisherWorker` reads committed pending rows and publishes them. The broker is therefore eventually consistent with the product database, and a broker outage only delays delivery.
+A separate `OutboxPublisherWorker` reads committed pending rows and publishes them. It can be started by the after-commit notification or by the scheduled fallback. The broker is therefore eventually consistent with the product database, and a broker outage only delays delivery.
 
 This is a local transaction only. It does not create a distributed transaction between MySQL and RabbitMQ.
 
@@ -57,40 +160,52 @@ BEGIN
   insert product
   serialize ProductCreatedEvent
   insert outbox_events (status = PENDING, attempts = 0)
+  publish OutboxEventCommittedEvent
 COMMIT
         |
-        v
-OutboxPublisherWorker (every app.outbox.publish-interval-ms)
-        |
-        v
-claim row: status = PENDING and lease expired
-  update locked_until = now + lease, attempts = attempts + 1
-COMMIT
-        |
-        v
-RabbitTemplate.send(erp.events, product.created, stored JSON, CorrelationData(eventId))
-        |
-        v
-wait for the correlated publisher confirm (bounded)
-        |
-        +-- ack and no return --> status = PUBLISHED, published_at = now
-        |
-        +-- nack / returned / timeout / exception
-                --> last_error = reason, locked_until = NULL, status stays PENDING
+        +------------------------------+
+        |                              |
+        v                              v
+AFTER_COMMIT notification       @Scheduled fallback
+  -> @Async trigger               (every app.outbox.publish-interval-ms)
+        |                              |
+        +--------------+---------------+
+                       |
+                       v
+        OutboxPublisherWorker.publishPendingEvents()
+                       |
+                       v
+        claim row: status = PENDING and lease expired
+          update locked_until = now + lease, attempts = attempts + 1
+        COMMIT
+                       |
+                       v
+        RabbitTemplate.send(erp.events, product.created,
+                            stored JSON, CorrelationData(eventId))
+                       |
+                       v
+        wait for the correlated publisher confirm (bounded)
+                       |
+                       +-- ack and no return --> status = PUBLISHED, published_at = now
+                       |
+                       +-- nack / returned / timeout / exception
+                               --> last_error = reason, locked_until = NULL,
+                                   status stays PENDING
 ```
 
-The worker never changes the event ID. Each retry publishes the same `eventId`, the same JSON payload, and uses the same correlation ID.
+The worker never changes the event ID. Each retry publishes the same `eventId`, the same JSON payload, and uses the same correlation ID. The notification path and the scheduled path both execute the same worker method.
 
 ## 4. How retries work
 
-- The worker runs on a fixed delay (`app.outbox.publish-interval-ms`, default `5000` ms).
+- The worker can be started immediately by the after-commit notification or by the scheduled fallback (`app.outbox.publish-interval-ms`, default `5000` ms).
 - Each run fetches at most `app.outbox.batch-size` rows (default `50`) whose status is `PENDING` and whose lease has expired.
-- A row is claimed with an atomic update. The update increments `attempts` and sets `locked_until`; a second worker cannot claim the same row while the lease is valid.
+- A row is claimed with an atomic update. The update increments `attempts` and sets `locked_until`; a second trigger cannot claim the same row while the lease is valid.
 - The claim transaction commits before any RabbitMQ operation. The network wait happens with no database transaction open.
 - On success, the row becomes `PUBLISHED` and `published_at` is set.
-- On failure, `last_error` is recorded, `locked_until` is cleared, and the row remains `PENDING`. The next scheduled run tries again.
+- On failure, `last_error` is recorded, `locked_until` is cleared, and the row remains `PENDING`. The next notification or scheduled run tries again.
 - `attempts` is incremented when the row is claimed, so a crash during publishing is still recorded as an attempt.
 - The lease (`app.outbox.claim-lease-ms`, default `30000` ms) also recovers rows left behind by a crashed worker or application instance.
+- The notification path normally publishes within milliseconds. The scheduled interval bounds the recovery latency when the notification is missed.
 
 There is currently no maximum attempt count, backoff schedule, or dead-letter queue for outbox rows. A persistent error is retried on every interval until an operator fixes it.
 
@@ -162,7 +277,7 @@ Prerequisites: MySQL, RabbitMQ, inventory-service, and product-service running.
      -d '{"name":"Outbox test","sku":"OUTBOX-1","price":10.00}'
    ```
 
-   The request should return `201 Created`.
+   The request should return `201 Created`. The after-commit notification attempts an immediate publish; because RabbitMQ is stopped, that attempt records a failure and leaves the row `PENDING`.
 
 4. Inspect the outbox row:
 
@@ -189,7 +304,7 @@ Prerequisites: MySQL, RabbitMQ, inventory-service, and product-service running.
    docker compose start rabbitmq
    ```
 
-   Wait for the next worker interval (default 5 seconds). Re-run the outbox query.
+   The notification is not retried, so wait for the next scheduled worker interval (default 5 seconds). Re-run the outbox query.
 
    Expected: `status = PUBLISHED`, `published_at` set, `last_error = NULL`.
 
@@ -207,23 +322,30 @@ Prerequisites: MySQL, RabbitMQ, inventory-service, and product-service running.
 
 | Property | Default | Meaning |
 |---|---|---|
-| `app.outbox.enabled` | `true` | Creates and schedules the publisher worker |
-| `app.outbox.publish-interval-ms` | `5000` | Fixed delay between worker runs |
+| `app.outbox.enabled` | `true` | Creates the worker, notification listener, async trigger, and scheduled fallback |
+| `app.outbox.publish-interval-ms` | `5000` | Fallback fixed delay between worker runs |
 | `app.outbox.batch-size` | `50` | Maximum rows fetched per run |
 | `app.outbox.confirm-timeout-ms` | `5000` | Maximum wait for a publisher confirm |
 | `app.outbox.claim-lease-ms` | `30000` | Claim lease before another worker may retry |
 
-Disable the worker in tests or during maintenance:
+The asynchronous notification executor is a `ThreadPoolTaskExecutor` named `outboxTaskExecutor` with core size `1`, maximum size `2`, and queue capacity `100`. It is intentionally separate from the scheduler and is not exposed as a new configuration property in this change.
+
+Disable the hybrid worker in tests or during maintenance:
 
 ```properties
 app.outbox.enabled=false
 ```
+
+With the worker disabled, product creation still writes the outbox row, but neither the notification path nor the scheduled fallback publishes it.
 
 ## 10. Remaining limitations
 
 - At-least-once delivery: duplicate events are possible; the consumer remains idempotent.
 - Published rows are retained. There is no cleanup, archival, or retention job yet.
 - Failed rows are retried indefinitely with fixed spacing; there is no max-attempt policy or dead-letter mechanism.
+- Application notifications are in-memory and best-effort. A lost, delayed, or rejected notification is recovered by scheduled polling, not by retrying the notification itself.
+- Multiple notifications can cause redundant pending-row scans. The atomic claim prevents concurrent publication of the same row, but it does not deduplicate the scans.
+- The bounded asynchronous executor can reject work under load. Rejection is logged and the scheduled fallback remains responsible for the row.
 - Product updates and deletions still do not emit events.
 - The outbox stores the event payload. If the event schema changes, consumers must handle both old and new stored payloads.
 - No cross-service transaction exists; inventory remains eventually consistent.
