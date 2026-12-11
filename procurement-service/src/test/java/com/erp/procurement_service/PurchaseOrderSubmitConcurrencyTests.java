@@ -3,6 +3,7 @@ package com.erp.procurement_service;
 import com.erp.procurement_service.client.ReferenceDataClient;
 import com.erp.procurement_service.dto.PurchaseOrderCreateRequest;
 import com.erp.procurement_service.dto.PurchaseOrderResponse;
+import com.erp.procurement_service.entity.PurchaseOrderStatus;
 import com.erp.procurement_service.service.DocumentSequenceService;
 import com.erp.procurement_service.service.PurchaseOrderService;
 import org.junit.jupiter.api.Test;
@@ -85,6 +86,50 @@ class PurchaseOrderSubmitConcurrencyTests {
 
             assertThat(numbers).isEqualTo(expected);
         } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentRollbackReleasesNumberForNextSuccessfulSubmission() throws Exception {
+        long organizationId = randomOrganizationId();
+        PurchaseOrderResponse order = createDraft(organizationId);
+        int year = Year.now().getValue();
+
+        TransactionTemplate transactionTemplate = new TransactionTemplate(transactionManager);
+        CountDownLatch lockHeld = new CountDownLatch(1);
+        CountDownLatch releaseLock = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try {
+            Future<?> failingSubmission = executor.submit(
+                    () -> transactionTemplate.executeWithoutResult(status -> {
+                        documentSequenceService.nextNumber(organizationId, PURCHASE_ORDER, year);
+                        lockHeld.countDown();
+                        try {
+                            releaseLock.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException exception) {
+                            Thread.currentThread().interrupt();
+                        }
+                        status.setRollbackOnly();
+                    }));
+
+            assertThat(lockHeld.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<PurchaseOrderResponse> successfulSubmission = executor.submit(
+                    () -> purchaseOrderService.submit(order.id()));
+
+            TimeUnit.MILLISECONDS.sleep(200);
+            releaseLock.countDown();
+
+            failingSubmission.get(5, TimeUnit.SECONDS);
+            PurchaseOrderResponse submitted = successfulSubmission.get(10, TimeUnit.SECONDS);
+
+            assertThat(submitted.orderNumber())
+                    .isEqualTo(String.format(Locale.ROOT, "PO-%d-%06d", year, 1));
+            assertThat(submitted.status()).isEqualTo(PurchaseOrderStatus.PENDING_APPROVAL);
+        } finally {
+            releaseLock.countDown();
             executor.shutdownNow();
         }
     }
