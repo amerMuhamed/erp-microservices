@@ -19,7 +19,6 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import java.math.BigDecimal;
 import java.util.List;
-import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -94,7 +93,6 @@ class GoodsReceiptConcurrencyTests {
             start.await(5, TimeUnit.SECONDS);
             try {
                 goodsReceiptService.create(new GoodsReceiptRequest(
-                        "GR-CONCURRENT-" + UUID.randomUUID(),
                         orderId,
                         null,
                         List.of(new GoodsReceiptItemRequest(itemId, quantity))

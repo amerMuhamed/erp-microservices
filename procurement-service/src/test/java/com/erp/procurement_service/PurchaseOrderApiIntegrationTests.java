@@ -235,14 +235,13 @@ class PurchaseOrderApiIntegrationTests {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
-                                  "receiptNumber":"GR-DUP-%s",
                                   "purchaseOrderId":%d,
                                   "items":[
                                     {"purchaseOrderItemId":%d,"receivedQuantity":1},
                                     {"purchaseOrderItemId":%d,"receivedQuantity":1}
                                   ]
                                 }
-                                """.formatted(UUID.randomUUID(), order.id(), order.itemId(), order.itemId())))
+                                """.formatted(order.id(), order.itemId(), order.itemId())))
                 .andExpect(status().isBadRequest());
     }
 
@@ -328,18 +327,17 @@ class PurchaseOrderApiIntegrationTests {
     }
 
     private static String receiptRequest(
-            String receiptNumber,
+            String ignoredReceiptNumber,
             long purchaseOrderId,
             long purchaseOrderItemId,
             int receivedQuantity
     ) {
         return """
                 {
-                  "receiptNumber":"%s",
                   "purchaseOrderId":%d,
                   "items":[{"purchaseOrderItemId":%d,"receivedQuantity":%d}]
                 }
-                """.formatted(receiptNumber, purchaseOrderId, purchaseOrderItemId, receivedQuantity);
+                """.formatted(purchaseOrderId, purchaseOrderItemId, receivedQuantity);
     }
 
     private static String body(MvcResult result) throws Exception {
