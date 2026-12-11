@@ -1,6 +1,6 @@
 # Transactional Outbox in product-service
 
-This document describes the transactional outbox implementation used by `product-service` to publish `ProductCreatedEvent` reliably without making product creation depend on RabbitMQ availability.
+This document describes the transactional outbox implementation used by `product-service` to publish `ProductCreatedEvent` reliably without making product creation depend on RabbitMQ availability. `procurement-service` uses the same pattern in its own database to publish `GoodsReceiptCreatedEvent` after a goods receipt commits.
 
 The implementation uses a **hybrid delivery model**: an after-commit application notification wakes an asynchronous worker immediately, while the existing scheduled worker remains the fallback that recovers anything the notification misses. MySQL remains the source of truth in both paths.
 
